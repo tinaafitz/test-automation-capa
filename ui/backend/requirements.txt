@@ -1,6 +1,9 @@
-fastapi==0.104.1
+fastapi==0.115.6
 uvicorn[standard]==0.24.0
-pydantic==2.5.0
+pydantic==2.14.4
+anthropic==2.16.0
+requests==2.34.2
+anyio==4.16.0
 websockets==12.0
 python-multipart==0.0.22
 aiofiles==23.2.1
@@ -37,3 +40,5 @@ sentry-sdk[fastapi]==1.45.1
 # Distributed task queue (Celery + Redis)
 celery[redis]>=5.3.0
 redis>=5.0.0
+# Templates (YAML preview rendering)
+jinja2==3.1.6

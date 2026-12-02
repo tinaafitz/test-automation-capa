@@ -24,6 +24,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime
 
 import yaml
@@ -60,32 +61,40 @@ async def health_check():
 # Versions
 # ============================================================================
 
+# Channel groups the UI offers. Version lists are never hardcoded: they come
+# from `rosa list versions --hosted-cp`, because the OCM REST search omits the
+# 5.x builds that rosa reports.
+_CHANNEL_GROUPS = ("stable", "fast", "candidate", "eus", "nightly")
+
+# Channels that never get a quick pick (nightly builds are too unstable to offer as one-click).
+_QUICK_PICK_EXCLUDED_CHANNELS = {"nightly"}
+
 # Channels whose newest release may legitimately be a pre-release build.
 _PRERELEASE_CHANNELS = {"candidate", "nightly"}
 
-# Versions that provision successfully but are NOT enumerated by OCM's
-# versions endpoint under the rosa_enabled + hosted_control_plane_enabled
-# filter. 5.0.0-rc.0 is verified: capi_tests build 351 brought up a
-# ROSAControlPlane with status.ready=true on it (channelGroup: candidate).
-# Without this merge the UI cannot offer a version the API refuses to list.
-# Anything not listed here is still reachable via the free-text override.
-_PINNED_VERSIONS = {
-    "candidate": ["5.0.0-rc.0"],
+_CHANNEL_LABELS = {
+    "stable": "Stable",
+    "fast": "Fast",
+    "candidate": "Candidate",
+    "eus": "EUS",
+    "nightly": "Nightly",
 }
 
-# Last-resort list for when OCM is unreachable AND the rosa CLI is unusable.
-# Responses built from this are tagged source="fallback" so the UI can say so
-# instead of presenting stale data as fact.
-_FALLBACK_VERSIONS = {
-    "stable": ["4.22.12", "4.22.11", "4.22.10", "4.21.9", "4.20.12", "4.19.22"],
-    "candidate": ["4.22.13", "4.22.12", "4.22.11", "4.21.9", "4.20.12"],
-}
+# Quick picks shell out to rosa once per channel, so cache them briefly.
+_QUICK_PICK_TTL_SECONDS = 300
+_quick_pick_cache = {"at": 0.0, "value": None}
 
 
 @router.get("/api/versions")
 async def get_supported_versions(channel_group: str = "stable"):
     """Get supported OpenShift versions — offloads to thread pool."""
     return await asyncio.to_thread(_get_supported_versions_sync, channel_group)
+
+
+@router.get("/api/versions/quick-picks")
+async def get_version_quick_picks():
+    """One quick pick per channel: that channel's newest version."""
+    return {"success": True, "quick_picks": await asyncio.to_thread(_quick_picks_sync)}
 
 
 def _pick_default(versions, channel_group, is_prerelease):
@@ -105,17 +114,12 @@ def _pick_default(versions, channel_group, is_prerelease):
 def _build_versions_response(versions, channel_group, source, error=None):
     from agents.ocm_client import is_prerelease, version_sort_key
 
-    # The default comes from what OCM actually enumerated, so merging a pinned
-    # version never silently redirects everyone's provisions onto it.
-    default_version = _pick_default(versions, channel_group, is_prerelease)
-
-    pinned = [v for v in _PINNED_VERSIONS.get(channel_group, []) if v not in versions]
-    merged = sorted(versions + pinned, key=version_sort_key, reverse=True)
+    merged = sorted(versions, key=version_sort_key, reverse=True)
+    default_version = _pick_default(merged, channel_group, is_prerelease)
 
     return {
         "success": True,
         "versions": merged,
-        "pinned_versions": pinned,
         "default_version": default_version or (merged[0] if merged else ""),
         "latest_version": merged[0] if merged else "",
         "channel_group": channel_group,
@@ -124,29 +128,68 @@ def _build_versions_response(versions, channel_group, source, error=None):
     }
 
 
+def _list_channel_versions(channel_group):
+    """Return (versions, source, error) for one channel, rosa CLI first."""
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+    from agents.ocm_client import get_ocm_client
+
+    ocm = get_ocm_client()
+    versions, err = ocm.list_versions_cli(channel_group)
+    if versions:
+        return versions, "rosa", None
+
+    # rosa unavailable: try OCM REST (it may return an incomplete list).
+    rest_versions, rest_err = ocm.list_versions(channel_group)
+    if rest_versions:
+        return rest_versions, "ocm", None
+    return [], "error", err or rest_err or "no versions returned"
+
+
 def _get_supported_versions_sync(channel_group: str = "stable"):
-    """Get supported OpenShift versions via OCM API with rosa CLI fallback."""
-    allowed_groups = {"stable", "fast", "candidate", "eus", "nightly"}
-    if channel_group not in allowed_groups:
+    """Supported OpenShift versions for one channel group."""
+    if channel_group not in _CHANNEL_GROUPS:
         channel_group = "stable"
 
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-
     try:
-        from agents.ocm_client import get_ocm_client
-        ocm = get_ocm_client()
-        versions, err = ocm.list_versions(channel_group)
-
-        if not err and versions:
-            return _build_versions_response(versions, channel_group, "ocm")
-
-        error = err or "OCM returned no versions"
+        versions, source, err = _list_channel_versions(channel_group)
     except Exception as e:
         print(f"Error fetching ROSA versions: {e}")
-        error = str(e)
+        versions, source, err = [], "error", str(e)
 
-    fallback = _FALLBACK_VERSIONS.get(channel_group, _FALLBACK_VERSIONS["stable"])
-    return _build_versions_response(fallback, channel_group, "fallback", error)
+    return _build_versions_response(versions, channel_group, source, err)
+
+
+def _quick_picks_sync():
+    """Newest version per channel, labelled by its major.minor."""
+    now = time.monotonic()
+    cached = _quick_pick_cache["value"]
+    if cached is not None and now - _quick_pick_cache["at"] < _QUICK_PICK_TTL_SECONDS:
+        return cached
+
+    from agents.ocm_client import is_prerelease
+
+    picks = []
+    for channel in _CHANNEL_GROUPS:
+        if channel in _QUICK_PICK_EXCLUDED_CHANNELS:
+            continue
+        try:
+            versions, _, _ = _list_channel_versions(channel)
+        except Exception as e:
+            print(f"Error fetching {channel} versions for quick picks: {e}")
+            continue
+        newest = _pick_default(versions, channel, is_prerelease)
+        if not newest:
+            continue
+        major_minor = ".".join(newest.split(".")[:2])
+        picks.append({
+            "id": f"{channel}-latest",
+            "label": f"{_CHANNEL_LABELS[channel]} {major_minor}",
+            "channelGroup": channel,
+            "version": newest,
+        })
+
+    _quick_pick_cache.update(at=now, value=picks)
+    return picks
 
 
 # ============================================================================

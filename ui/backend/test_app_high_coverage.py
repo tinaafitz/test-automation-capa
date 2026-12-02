@@ -4159,7 +4159,8 @@ class TestGetSupportedVersionsSync:
     @staticmethod
     def _stub_ocm(versions, err=None):
         client = MagicMock()
-        client.list_versions.return_value = (versions, err)
+        client.list_versions_cli.return_value = (versions, err)
+        client.list_versions.return_value = ([], err)
         return patch("agents.ocm_client.get_ocm_client", return_value=client)
 
     def test_success_parses_versions(self):
@@ -4170,23 +4171,19 @@ class TestGetSupportedVersionsSync:
         assert result["latest_version"] == "4.21.0"
         assert result["default_version"] == "4.21.0"
 
-    def test_command_fails_fallback(self):
+    def test_command_fails_reports_error_without_builtin_list(self):
         with self._stub_ocm([], err="not found"):
             result = _get_supported_versions_sync()
-        assert len(result["versions"]) > 0
-        assert result["source"] == "fallback"
+        assert result["versions"] == []
+        assert result["source"] == "error"
 
-    def test_empty_output_fallback(self):
-        with self._stub_ocm([]):
-            result = _get_supported_versions_sync()
-        assert len(result["versions"]) > 0
-        assert result["source"] == "fallback"
-
-    def test_exception_fallback(self):
+    def test_exception_reports_error(self):
         with patch("agents.ocm_client.get_ocm_client", side_effect=Exception("rosa not installed")):
             result = _get_supported_versions_sync()
-        assert len(result["versions"]) > 0
-        assert result["source"] == "fallback"
+        assert result["versions"] == []
+        assert result["source"] == "error"
+
+
 
 
 ###############################################################################

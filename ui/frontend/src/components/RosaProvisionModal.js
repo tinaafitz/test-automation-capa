@@ -1275,14 +1275,8 @@ const isPrereleaseVersion = (v) => VERSION_RE.test(v || '') && (v || '').include
 
 const PRERELEASE_CHANNELS = ['candidate', 'nightly'];
 
-// Named shortcuts that set channel and version together. A pick may name a
-// version OCM does not enumerate (5.0.0-rc.0 is one) — the version list is
-// seeded with it so the select always has a matching option.
-const QUICK_PICKS = [
-  { id: 'ocp50-candidate', label: '5.0 candidate', channelGroup: 'candidate', version: '5.0.0-rc.0' },
-  { id: 'latest-stable', label: 'Latest stable', channelGroup: 'stable', version: 'latest' },
-  { id: 'latest-candidate', label: 'Latest candidate', channelGroup: 'candidate', version: 'latest' },
-];
+// Quick picks (one per channel, each the channel's newest version) are fetched
+// from /api/versions/quick-picks, not hardcoded.
 
 const OTHER_VERSION = '__other__';
 
@@ -1299,7 +1293,7 @@ export function ExpressProvision({ onSubmit }) {
   const [showOverride, setShowOverride] = useState(false);
 
   const [availableVersions, setAvailableVersions] = useState([]);
-  const [pinnedVersions, setPinnedVersions] = useState([]);
+  const [quickPicks, setQuickPicks] = useState([]);
   const [versionsMeta, setVersionsMeta] = useState({ source: null, error: null });
   const [loadingVersions, setLoadingVersions] = useState(false);
   const [retryToken, setRetryToken] = useState(0);
@@ -1327,7 +1321,6 @@ export function ExpressProvision({ onSubmit }) {
 
         const list = data.versions || [];
         setAvailableVersions(list);
-        setPinnedVersions(data.pinned_versions || []);
         setVersionsMeta({ source: data.source || 'ocm', error: data.error || null });
         setVersion((current) => (
           versionSourceRef.current !== 'auto' && current
@@ -1338,7 +1331,6 @@ export function ExpressProvision({ onSubmit }) {
         if (seq !== requestSeq.current) return;
         // Surface the failure instead of silently provisioning a guessed version.
         setAvailableVersions([]);
-        setPinnedVersions([]);
         setVersionsMeta({ source: 'error', error: err?.message || String(err) });
       } finally {
         if (seq === requestSeq.current) setLoadingVersions(false);
@@ -1364,18 +1356,24 @@ export function ExpressProvision({ onSubmit }) {
   const channelMismatch = prerelease && !PRERELEASE_CHANNELS.includes(channelGroup);
   const notListed = versionValid && availableVersions.length > 0
     && !availableVersions.includes(version);
-  const degraded = versionsMeta.source === 'fallback' || versionsMeta.source === 'error';
+  const degraded = versionsMeta.source === 'error';
+
+  // Quick picks come from the backend (rosa-backed), one per channel.
+  useEffect(() => {
+    let cancelled = false;
+    fetch(buildApiUrl(`${API_ENDPOINTS.VERSIONS}/quick-picks`))
+      .then((response) => response.json())
+      .then((data) => { if (!cancelled) setQuickPicks(data.quick_picks || []); })
+      .catch((err) => console.error('Error fetching quick picks:', err));
+    return () => { cancelled = true; };
+  }, []);
 
   const handleQuickPick = (pick) => {
     setActivePreset(pick.id);
     setShowOverride(false);
     setChannelGroup(pick.channelGroup);
-    if (pick.version === 'latest') {
-      setVersionIntent('auto');
-    } else {
-      setVersionIntent('preset');
-      setVersion(pick.version);
-    }
+    setVersionIntent('preset');
+    setVersion(pick.version);
   };
 
   const handleChannelChange = (value) => {
@@ -1428,10 +1426,11 @@ export function ExpressProvision({ onSubmit }) {
     <div className="space-y-4">
       <div className="flex items-center gap-2 flex-wrap">
         <span className="text-xs font-medium text-gray-500 mr-1">Quick picks</span>
-        {QUICK_PICKS.map((pick) => (
+        {quickPicks.map((pick) => (
           <button
             key={pick.id}
             type="button"
+            title={pick.version}
             onClick={() => handleQuickPick(pick)}
             className={`px-3 py-1 text-xs font-medium rounded-full border transition-colors ${
               activePreset === pick.id
@@ -1503,8 +1502,8 @@ export function ExpressProvision({ onSubmit }) {
               {versionOptions.map((v, i) => (
                 <option key={v} value={v}>
                   {v}
-                  {pinnedVersions.includes(v) ? ' (pre-release)' : ''}
-                  {i === 0 && !pinnedVersions.includes(v) ? ' (latest)' : ''}
+                  {isPrereleaseVersion(v) ? ' (pre-release)' : ''}
+                  {i === 0 && !isPrereleaseVersion(v) ? ' (latest)' : ''}
                 </option>
               ))}
               <option value={OTHER_VERSION}>Other version…</option>
@@ -1585,9 +1584,7 @@ export function ExpressProvision({ onSubmit }) {
 
       {degraded && (
         <p className="text-xs text-amber-600">
-          {versionsMeta.source === 'fallback'
-            ? "Couldn't reach OCM — showing a built-in version list."
-            : `Couldn't load versions${versionsMeta.error ? `: ${versionsMeta.error}` : ''}.`}
+          {`Couldn't load versions${versionsMeta.error ? `: ${versionsMeta.error}` : ''}.`}
           <button
             type="button"
             onClick={() => setRetryToken((t) => t + 1)}
