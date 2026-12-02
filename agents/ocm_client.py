@@ -427,11 +427,15 @@ class OCMClient:
             self._log(f"OCM list_versions failed: {e}, falling back to CLI", "debug")
             return self._list_versions_cli(channel_group)
 
+    def list_versions_cli(self, channel_group: str = "stable") -> Tuple[List[str], Optional[str]]:
+        """Versions from `rosa list versions --hosted-cp`. Includes the 5.x builds OCM's REST search omits."""
+        return self._list_versions_cli(channel_group)
+
     def _list_versions_cli(self, channel_group: str = "stable") -> Tuple[List[str], Optional[str]]:
         try:
             result = subprocess.run(
-                ["rosa", "list", "versions", "--channel-group", channel_group],
-                capture_output=True, text=True, timeout=10,
+                ["rosa", "list", "versions", "--channel-group", channel_group, "--hosted-cp"],
+                capture_output=True, text=True, timeout=60,
             )
             if result.returncode != 0:
                 return [], result.stderr.strip() or "rosa list versions failed"

@@ -4,7 +4,7 @@
  * Motivating bugs:
  *  - the summary line rendered availableVersions[1] while handleSubmit sent
  *    defaultVersion, so the user was shown one version and provisioned another;
- *  - there was no way to reach a version OCM does not enumerate (5.0.0-rc.0).
+ *  - quick picks were hardcoded instead of coming from the rosa-backed list.
  */
 
 import React from 'react';
@@ -32,22 +32,29 @@ const respond = (body) => ({ ok: true, json: async () => body });
 
 const STABLE = {
   versions: ['4.22.13', '4.22.12', '4.20.12'],
-  pinned_versions: [],
   default_version: '4.22.13',
   channel_group: 'stable',
-  source: 'ocm',
+  source: 'rosa',
 };
 
 const CANDIDATE = {
-  versions: ['5.0.0-rc.0', '4.22.13', '4.22.12'],
-  pinned_versions: ['5.0.0-rc.0'],
-  default_version: '4.22.13',
+  versions: ['5.0.3', '5.0.2', '4.22.13', '4.22.12'],
+  default_version: '5.0.3',
   channel_group: 'candidate',
-  source: 'ocm',
+  source: 'rosa',
 };
 
-const byChannel = (url) =>
-  respond(url.includes('candidate') ? CANDIDATE : STABLE);
+// One quick pick per channel, each that channel's newest version (from the API).
+const QUICK_PICKS = [
+  { id: 'stable-latest', label: 'Stable 4.22', channelGroup: 'stable', version: '4.22.13' },
+  { id: 'candidate-latest', label: 'Candidate 5.0', channelGroup: 'candidate', version: '5.0.3' },
+  { id: 'nightly-latest', label: 'Nightly 5.1', channelGroup: 'nightly', version: '5.1.0-0.nightly-2026-12-02-132601' },
+];
+
+const byChannel = (url) => {
+  if (url.includes('/quick-picks')) return respond({ success: true, quick_picks: QUICK_PICKS });
+  return respond(url.includes('candidate') ? CANDIDATE : STABLE);
+};
 
 beforeEach(() => {
   mockFetch.mockReset();
@@ -97,7 +104,12 @@ describe('ExpressProvision version selection', () => {
     );
   });
 
-  it('labels pinned pre-release builds', async () => {
+  it('labels pre-release builds from their version string', async () => {
+    mockFetch.mockImplementation((url) =>
+      Promise.resolve(respond(url.includes('/quick-picks')
+        ? { quick_picks: [] }
+        : { ...CANDIDATE, versions: ['5.0.0-rc.0', '4.22.13'] })),
+    );
     await renderExpress();
     fireEvent.change(channelSelect(), { target: { value: 'candidate' } });
 
@@ -107,66 +119,62 @@ describe('ExpressProvision version selection', () => {
   });
 });
 
-describe('ExpressProvision 5.0 candidate quick pick', () => {
-  it('submits 5.0.0-rc.0 on the candidate channel', async () => {
-    const onSubmit = await renderExpress();
+describe('ExpressProvision quick picks', () => {
+  it('renders one quick pick per channel from the API', async () => {
+    await renderExpress();
 
-    fireEvent.click(screen.getByRole('button', { name: '5.0 candidate' }));
-    await waitFor(() => expect(versionSelect()).toHaveValue('5.0.0-rc.0'));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Stable 4.22' })).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Candidate 5.0' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Nightly 5.1' })).toBeInTheDocument();
+  });
+
+  it('selects the channel and newest version for the candidate pick', async () => {
+    const onSubmit = await renderExpress();
+    await waitFor(() => screen.getByRole('button', { name: 'Candidate 5.0' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Candidate 5.0' }));
+    await waitFor(() => expect(versionSelect()).toHaveValue('5.0.3'));
     expect(channelSelect()).toHaveValue('candidate');
 
     await settled();
     fireEvent.click(provisionButton());
     await waitFor(() => expect(onSubmit).toHaveBeenCalled());
     expect(onSubmit.mock.calls[0][0]).toMatchObject({
-      openShiftVersion: '5.0.0-rc.0',
+      openShiftVersion: '5.0.3',
       channelGroup: 'candidate',
     });
   });
 
-  it('still works when the API does not enumerate 5.0.0-rc.0', async () => {
-    // The pinned merge lives server-side; if it ever regresses, the preset
-    // must not silently fall back to a different version.
-    mockFetch.mockImplementation((url) =>
-      Promise.resolve(
-        respond(
-          url.includes('candidate')
-            ? { ...CANDIDATE, versions: ['4.22.13'], pinned_versions: [] }
-            : STABLE,
-        ),
-      ),
-    );
-    const onSubmit = await renderExpress();
-
-    fireEvent.click(screen.getByRole('button', { name: '5.0 candidate' }));
-    await waitFor(() => expect(versionSelect()).toHaveValue('5.0.0-rc.0'));
-
-    await settled();
-    fireEvent.click(provisionButton());
-    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
-    expect(onSubmit.mock.calls[0][0].openShiftVersion).toBe('5.0.0-rc.0');
-    expect(screen.getByText(/Not in the candidate list/)).toBeInTheDocument();
-  });
-
   it('keeps the preset version through the channel refetch', async () => {
     await renderExpress();
-    fireEvent.click(screen.getByRole('button', { name: '5.0 candidate' }));
+    await waitFor(() => screen.getByRole('button', { name: 'Candidate 5.0' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Candidate 5.0' }));
 
     await waitFor(() =>
       expect(mockFetch).toHaveBeenCalledWith(
         'http://localhost:8000/api/versions?channel_group=candidate',
       ),
     );
-    // The response carries default_version 4.22.13; explicit intent wins.
-    expect(versionSelect()).toHaveValue('5.0.0-rc.0');
+    // The response carries default_version 5.0.3; explicit intent wins.
+    expect(versionSelect()).toHaveValue('5.0.3');
   });
 
-  it('follows the channel default for a "latest" pick', async () => {
-    await renderExpress();
-    fireEvent.click(screen.getByRole('button', { name: 'Latest candidate' }));
+  it('keeps a quick-pick version that the channel list does not contain', async () => {
+    mockFetch.mockImplementation((url) =>
+      Promise.resolve(respond(url.includes('/quick-picks')
+        ? { quick_picks: [{ id: 'x', label: 'Nightly 5.1', channelGroup: 'nightly', version: '5.1.0-0.nightly-2026-12-02-132601' }] }
+        : { ...CANDIDATE, channel_group: 'nightly', versions: ['4.22.13'], default_version: '4.22.13' })),
+    );
+    const onSubmit = await renderExpress();
+    await waitFor(() => screen.getByRole('button', { name: 'Nightly 5.1' }));
 
-    await waitFor(() => expect(channelSelect()).toHaveValue('candidate'));
-    await waitFor(() => expect(versionSelect()).toHaveValue('4.22.13'));
+    fireEvent.click(screen.getByRole('button', { name: 'Nightly 5.1' }));
+    await waitFor(() => expect(versionSelect()).toHaveValue('5.1.0-0.nightly-2026-12-02-132601'));
+
+    await settled();
+    fireEvent.click(provisionButton());
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    expect(onSubmit.mock.calls[0][0].openShiftVersion).toBe('5.1.0-0.nightly-2026-12-02-132601');
   });
 });
 
@@ -199,13 +207,15 @@ describe('ExpressProvision manual override', () => {
 });
 
 describe('ExpressProvision degraded version list', () => {
-  it('warns when the backend served its built-in list', async () => {
-    mockFetch.mockImplementation(() =>
-      Promise.resolve(respond({ ...STABLE, source: 'fallback', error: 'connection refused' })),
+  it('warns when the backend could not reach rosa or OCM', async () => {
+    mockFetch.mockImplementation((url) =>
+      Promise.resolve(url.includes('/quick-picks')
+        ? respond({ quick_picks: [] })
+        : respond({ ...STABLE, versions: [], source: 'error', error: 'connection refused' })),
     );
     await renderExpress();
 
-    expect(screen.getByText(/Couldn't reach OCM/)).toBeInTheDocument();
+    expect(screen.getByText(/Couldn't load versions: connection refused/)).toBeInTheDocument();
   });
 
   it('surfaces a fetch failure instead of submitting a guessed version', async () => {

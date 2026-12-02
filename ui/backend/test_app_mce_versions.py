@@ -43,7 +43,11 @@ client = TestClient(app_module.app)
 # =============================================
 
 
-from static_routes import _get_supported_versions_sync  # noqa: E402
+from static_routes import (  # noqa: E402
+    _get_supported_versions_sync,
+    _quick_pick_cache,
+    _quick_picks_sync,
+)
 
 
 def _stub_ocm(versions, err=None):
@@ -53,18 +57,21 @@ def _stub_ocm(versions, err=None):
     machine happened to have no usable OCM credentials.
     """
     client = MagicMock()
-    client.list_versions.return_value = (versions, err)
+    client.list_versions_cli.return_value = (versions, err)
+    client.list_versions.return_value = ([], err)
     return patch("agents.ocm_client.get_ocm_client", return_value=client)
 
 
 class TestSupportedVersions:
-    def test_ocm_versions_success(self):
+    def setup_method(self):
+        _quick_pick_cache.update(at=0.0, value=None)
+
+    def test_rosa_versions_success(self):
         with _stub_ocm(["4.21.0", "4.20.12", "4.20.11", "4.19.22"]):
             result = _get_supported_versions_sync()
         assert "4.21.0" in result["versions"]
-        assert "4.20.12" in result["versions"]
         assert result["latest_version"] == "4.21.0"
-        assert result["source"] == "ocm"
+        assert result["source"] == "rosa"
 
     def test_default_is_newest_not_second_newest(self):
         # Regression: default_version used to be versions[1], making the newest
@@ -73,47 +80,73 @@ class TestSupportedVersions:
             result = _get_supported_versions_sync("stable")
         assert result["default_version"] == "4.22.13"
 
-    def test_ocm_error_falls_back(self):
-        with _stub_ocm([], err="connection refused"):
-            result = _get_supported_versions_sync()
-        assert len(result["versions"]) > 0
-        assert result["source"] == "fallback"
-        assert result["error"] == "connection refused"
-
-    def test_ocm_empty_falls_back(self):
-        with _stub_ocm([]):
-            result = _get_supported_versions_sync()
-        assert len(result["versions"]) > 0
-        assert result["source"] == "fallback"
-
-    def test_ocm_exception_falls_back(self):
-        with patch("agents.ocm_client.get_ocm_client", side_effect=Exception("boom")):
-            result = _get_supported_versions_sync()
-        assert len(result["versions"]) > 0
-        assert result["source"] == "fallback"
-
-    def test_candidate_offers_pinned_prerelease(self):
-        # 5.0.0-rc.0 provisions but is not enumerated by OCM's HCP-filtered
-        # version list, so it must be merged in for the UI to offer it.
-        with _stub_ocm(["4.22.13", "4.22.12"]):
-            result = _get_supported_versions_sync("candidate")
-        assert "5.0.0-rc.0" in result["versions"]
-        assert "5.0.0-rc.0" in result["pinned_versions"]
-        # Sorted newest-first, so the pre-release leads the list...
-        assert result["versions"][0] == "5.0.0-rc.0"
-        # ...but the default stays on what OCM actually enumerated.
-        assert result["default_version"] == "4.22.13"
-
     def test_stable_does_not_default_to_prerelease(self):
         with _stub_ocm(["5.0.0-rc.1", "4.22.13"]):
             result = _get_supported_versions_sync("stable")
         assert result["default_version"] == "4.22.13"
 
-    def test_stable_has_no_pinned_versions(self):
-        with _stub_ocm(["4.22.13"]):
+    def test_candidate_includes_5x_from_rosa(self):
+        # The OCM REST search omits 5.x builds; rosa is the source of truth.
+        with _stub_ocm(["5.0.3", "5.0.2", "4.22.13"]):
+            result = _get_supported_versions_sync("candidate")
+        assert result["versions"][0] == "5.0.3"
+        assert result["default_version"] == "5.0.3"
+
+    def test_rest_used_when_rosa_is_unavailable(self):
+        client = MagicMock()
+        client.list_versions_cli.return_value = ([], "rosa not installed")
+        client.list_versions.return_value = (["4.22.13"], None)
+        with patch("agents.ocm_client.get_ocm_client", return_value=client):
             result = _get_supported_versions_sync("stable")
-        assert result["pinned_versions"] == []
-        assert "5.0.0-rc.0" not in result["versions"]
+        assert result["versions"] == ["4.22.13"]
+        assert result["source"] == "ocm"
+
+    def test_no_built_in_list_when_every_source_fails(self):
+        with _stub_ocm([], err="connection refused"):
+            result = _get_supported_versions_sync()
+        assert result["versions"] == []
+        assert result["source"] == "error"
+        assert result["error"] == "connection refused"
+
+    def test_client_exception_reports_error(self):
+        with patch("agents.ocm_client.get_ocm_client", side_effect=Exception("boom")):
+            result = _get_supported_versions_sync()
+        assert result["versions"] == []
+        assert result["source"] == "error"
+
+
+class TestQuickPicks:
+    def setup_method(self):
+        _quick_pick_cache.update(at=0.0, value=None)
+
+    def test_one_pick_per_channel_at_its_newest_version(self):
+        by_channel = {
+            "stable": ["5.0.1", "4.22.22"],
+            "fast": ["5.0.3", "5.0.1"],
+            "candidate": ["5.0.3", "5.0.2"],
+            "eus": [],
+            "nightly": ["5.1.0-0.nightly-2026-12-02-132601", "5.0.0-0.nightly-2026-11-28-074528"],
+        }
+        client = MagicMock()
+        client.list_versions_cli.side_effect = lambda ch: (by_channel[ch], None)
+        with patch("agents.ocm_client.get_ocm_client", return_value=client):
+            picks = _quick_picks_sync()
+        by_group = {p["channelGroup"]: p for p in picks}
+        assert by_group["stable"]["version"] == "5.0.1"
+        assert by_group["stable"]["label"] == "Stable 5.0"
+        assert by_group["candidate"]["version"] == "5.0.3"
+        # Nightly builds never get a quick pick.
+        assert "nightly" not in by_group
+        # A channel rosa reports no versions for is left out, not hardcoded.
+        assert "eus" not in by_group
+
+    def test_result_is_cached_between_calls(self):
+        client = MagicMock()
+        client.list_versions_cli.return_value = (["5.0.3"], None)
+        with patch("agents.ocm_client.get_ocm_client", return_value=client):
+            _quick_picks_sync()
+            _quick_picks_sync()
+        assert client.list_versions_cli.call_count == 4  # one per non-nightly channel, once
 
 
 # =============================================
